@@ -1935,18 +1935,36 @@ function defineDshPanel(options, render) {
   });
 }
 const MANIFEST_PATH = ".vobs/studio/preview.json";
+const IDENTITY_KEYS = ["id", "sessionId", "key", "uuid"];
+function identityOf(row, mapKey) {
+  const candidates = [{ value: mapKey, key: "byId key" }];
+  const record = row;
+  for (const key of IDENTITY_KEYS) candidates.push({ value: record[key], key });
+  for (const candidate of candidates) {
+    if (typeof candidate.value === "string" && candidate.value.trim() !== "") {
+      return { id: candidate.value.trim(), key: candidate.key };
+    }
+  }
+  return void 0;
+}
 function pickSession(ctx) {
   const list = ctx?.get?.("sessions")?.list;
-  if (list === void 0 || typeof list.getSnapshot !== "function") return void 0;
+  if (list === void 0 || typeof list.getSnapshot !== "function") return { kind: "no-service" };
   let snapshot;
   try {
     snapshot = list.getSnapshot();
   } catch {
-    return void 0;
+    return { kind: "no-service" };
   }
-  const rows = Object.values(snapshot.byId ?? {}).filter((row) => row.blank !== true);
-  if (rows.length === 0) return void 0;
-  return rows.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0];
+  const candidates = Object.entries(snapshot.byId ?? {}).map(([mapKey, row]) => ({ row, identity: identityOf(row, mapKey) })).filter(
+    (candidate) => candidate.identity !== void 0 && candidate.row.blank !== true
+  );
+  if (candidates.length === 0) return { kind: "no-identity" };
+  const withWorkspace = candidates.filter((candidate) => typeof candidate.row.cwd === "string" && candidate.row.cwd.trim() !== "");
+  const pool = withWorkspace.length > 0 ? withWorkspace : candidates;
+  const newest = [...pool].sort((a, b) => (b.row.updatedAt ?? 0) - (a.row.updatedAt ?? 0))[0];
+  const workspace = typeof newest.row.cwd === "string" && newest.row.cwd.trim() !== "" ? newest.row.cwd : void 0;
+  return { kind: "ok", id: newest.identity.id, identityKey: newest.identity.key, workspace };
 }
 function unwrapCall(raw) {
   if (raw !== null && typeof raw === "object" && "ok" in raw) {
@@ -1954,7 +1972,7 @@ function unwrapCall(raw) {
     if (r.ok === true) return { kind: "value", value: r.value };
     const code = String(r.error?.code ?? "unknown");
     const message = String(r.error?.message ?? "remote call failed");
-    return { kind: "failure", reason: `${code}: ${message}` };
+    return { kind: "failure", reason: `${code}: ${message}`, code };
   }
   return { kind: "value", value: raw };
 }
@@ -1977,8 +1995,9 @@ function asBytes(value) {
   return typeof candidate.byteLength === "number" ? candidate : void 0;
 }
 async function readFileBest(faces, sessionId, path) {
-  if (faces.length === 0) return { kind: "unreadable", reason: "no workspaceFiles face available" };
+  if (faces.length === 0) return { kind: "unreadable", reason: "no workspaceFiles face available", codes: [] };
   const reports = [];
+  const codes = [];
   let allEmptyOk = true;
   for (let i = 0; i < faces.length; i += 1) {
     const read = await readTextWithReason(faces[i], sessionId, path);
@@ -1988,16 +2007,18 @@ async function readFileBest(faces, sessionId, path) {
       reports.push(`${tag}: ok but empty${read.debug ? ` (${read.debug})` : ""}`);
     } else {
       allEmptyOk = false;
+      if (read.code !== void 0) codes.push(read.code);
       reports.push(`${tag}: ${read.reason}${read.debug ? ` (${read.debug})` : ""}`);
     }
   }
   if (allEmptyOk) return { kind: "ok", text: "" };
-  return { kind: "unreadable", reason: reports.join(" | ") };
+  return { kind: "unreadable", reason: reports.join(" | "), codes };
 }
 async function readTextWithReason(api, sessionId, path) {
   let sawChannel = false;
   let allEmpty = true;
   let reason;
+  let code;
   const debug = [];
   if (typeof api.readBytes === "function") {
     sawChannel = true;
@@ -2006,6 +2027,7 @@ async function readTextWithReason(api, sessionId, path) {
       if (unwrapped.kind === "failure") {
         allEmpty = false;
         reason = unwrapped.reason;
+        code = unwrapped.code;
         debug.push(`readBytes failed: ${reason}`);
       } else {
         const bytes = asBytes(unwrapped.value);
@@ -2031,6 +2053,7 @@ async function readTextWithReason(api, sessionId, path) {
         if (unwrapped.kind === "failure") {
           allEmpty = false;
           reason = unwrapped.reason;
+          code = unwrapped.code;
           debug.push(`read failed: ${reason}`);
           break;
         }
@@ -2059,12 +2082,11 @@ async function readTextWithReason(api, sessionId, path) {
   }
   if (!sawChannel) return { kind: "unreadable", reason: "workspaceFiles has no usable read method" };
   if (allEmpty) return { kind: "ok", text: "", debug: debug.join(" | ") };
-  return { kind: "unreadable", reason: reason ?? "the file could not be read", debug: debug.join(" | ") };
+  return { kind: "unreadable", reason: reason ?? "the file could not be read", ...code === void 0 ? {} : { code }, debug: debug.join(" | ") };
 }
 const EMPTY = { status: "loading", message: "Reading the preview manifest…" };
 const joinPath = (base, rel) => {
   if (base === void 0 || base === "") return rel;
-  if (rel === "") return base.replace(/[\\/]+$/u, "");
   return `${base.replace(/[\\/]+$/u, "")}/${rel.replace(/^[\\/]+/u, "")}`;
 };
 const MISSING_MESSAGE = "No preview manifest yet. Generate pages first (the skill writes .vobs/studio/preview.json).";
@@ -2090,19 +2112,20 @@ function createStudioSource(ctx, options = {}) {
     try {
       const session = pickSession(ctx);
       const faces = workspaceFacesOf(ctx);
-      if (session === void 0 || faces.length === 0) {
+      if (session.kind !== "ok" || faces.length === 0) {
         setState({
           status: "unavailable",
-          message: session === void 0 ? "Waiting for the sessions service (it registers after plugins load) — retrying…" : "Waiting for the workspace-files service — retrying…"
+          message: faces.length === 0 ? "Waiting for the workspace-files service — retrying…" : session.kind === "no-service" ? "Waiting for the sessions service (it registers after plugins load) — retrying…" : "The session list exposed no usable session id — retrying…"
         });
         return;
       }
-      sessionId = String(session.sessionId ?? "");
-      workspace = session.cwd;
-      const manifestPath = joinPath(workspace, MANIFEST_PATH);
+      sessionId = session.id;
+      workspace = session.workspace;
+      const manifestPath = MANIFEST_PATH;
       const read = await readFileBest(faces, sessionId, manifestPath);
       if (read.kind === "unreadable") {
-        if (studioState2.value.status !== "ready") showMissing(sessionId, workspace, read.reason);
+        const onlyMissing = read.codes.length > 0 && read.codes.every((code) => code === "workspace-file/not-found");
+        if (studioState2.value.status !== "ready") showMissing(sessionId, workspace, onlyMissing ? void 0 : read.reason);
         return;
       }
       if (read.text.trim() === "") {
@@ -2136,7 +2159,7 @@ function createStudioSource(ctx, options = {}) {
       const version = manifest.version ?? 0;
       if (version !== lastDesignVersion) {
         lastDesignVersion = version;
-        const designPath = joinPath(joinPath(workspace, String(manifest.project?.dir ?? "")), "DESIGN.md");
+        const designPath = joinPath(String(manifest.project?.dir ?? ""), "DESIGN.md");
         const design = await readFileBest(faces, sessionId, designPath);
         if (design.kind === "ok" && design.text.trim() !== "") {
           setState({ designMdText: design.text, designMdNote: void 0 });

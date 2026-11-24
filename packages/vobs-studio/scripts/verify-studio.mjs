@@ -9,12 +9,16 @@
  *   4. lib/client.js registers exactly one factory; executing it has no side effects
  *   5. apply() registers into `main` (keyed) + `sidebar.panellist`
  *   6. With fake sessions + remote.workspaceFiles services, the preview manifest flows
- *      through: the panel reaches `ready`, the page list renders, the iframe points at
- *      the static server, and page switching updates the iframe
- *   7. After effect cleanup the shadow root is emptied
- *   8. Real-Host missing-file semantics (stat/read THROW for an absent file — the wire
- *      schema has no "absent" shape): the panel shows the setup card, never a JSON
- *      error; a genuinely broken manifest still surfaces as an actionable error
+ *      through: the panel reaches `ready`, the page list renders, and page switching works
+ *   7. The Remote call carries the REAL session identity of this DSH build (the `byId` key /
+ *      row `id` — NOT the absent `sessionId` field; an empty id made the Host's
+ *      workspaceFileScope lookup throw `gateway/lookup-failed` on a real install) and
+ *      workspace-relative paths
+ *   8. After effect cleanup the shadow root is emptied
+ *   9. Real-Host missing-file semantics (both faces answer `workspace-file/not-found`): the
+ *      panel shows the setup card WITHOUT a scary diagnostic; a broken manifest still errors
+ *   10. No Host call at all when the session list exposes no usable identity
+ *   11. The readBytes face (wire envelope + native bytes) reaches ready as well
  *
  * Run: node scripts/verify-studio.mjs
  */
@@ -156,30 +160,61 @@ const MANIFEST_JSON = JSON.stringify({
 const SOURCE_PAGE = "import { createVobs } from '@vobs/vobs'\nexport function Home() { return null }\n"
 const DESIGN_MD = '# DESIGN\n\n## Tone\n\n- print editorial, committed\n\n## Typography\n\n- **Fraunces** woff2 + argued CJK system stack\n'
 
+/**
+ * The REAL row shape of the installed DSH (0.2.0-rc.2), read from the asar:
+ * `dsh-api-session-controller/lib/types/client/sessions/service.js → projectList()` stores
+ * `byId[entry.sessionId] = { id: entry.sessionId, displayTitle, blank, updatedAt, cwd, … }`.
+ * **The identity is the `byId` key / row `id`; there is no `sessionId` row field.** An older
+ * fake here used `{ sessionId: 's1' }` rows, which hid a shipped regression: the panel read
+ * `row.sessionId` → `undefined` → `''`, and the Host's `workspaceFileScope` lookup throws on
+ * an empty id (`sessionPersistence.stat('')` → "cannot encode an empty path segment"), so
+ * every read failed with the opaque `gateway/lookup-failed` seen on a real install.
+ */
+const SESSION_ID = 'session-76e6b88f-04f6-4576-a9cd-934e91d150ea'
+const realSessionsSnapshot = () => ({
+  ids: [SESSION_ID],
+  byId: {
+    [SESSION_ID]: {
+      id: SESSION_ID,
+      displayTitle: 'demo session',
+      running: false,
+      retainedBy: { gateway: 1 },
+      blank: false,
+      updatedAt: 9,
+      cwd: 'C:/work/demo'
+    }
+  }
+})
+
+/** Every workspaceFiles call the panel made — the identity it sent is the assertion surface. */
+const workspaceCalls = []
+const recordWorkspaceCall = (method, sessionId, filePath) => {
+  workspaceCalls.push({ method, sessionId: String(sessionId), path: String(filePath) })
+}
+
 const fakeServices = {
   sessions: {
     list: {
-      getSnapshot: () => ({
-        byId: {
-          s1: { sessionId: 's1', title: 'demo session', blank: false, updatedAt: 9, cwd: 'C:/work/demo' }
-        }
-      })
+      getSnapshot: () => realSessionsSnapshot()
     }
   },
   remote: {
     workspaceFiles: {
-      // The client sends ABSOLUTE paths (workspace + rel) per the Host contract, and the
-      // Host wraps every result in the wire envelope ({ok, value} / {ok, error}).
+      // Paths are workspace-RELATIVE (the Host contract: `lstat(path, { cwd: workspaceRoot })`
+      // and `fs.resolve(path, { cwd: workspaceRoot })`), and every result is a wire envelope
+      // ({ok, value} / {ok, error}).
       stat: async (sessionId, filePath) => {
         const p = String(filePath)
-        if (p.endsWith('.vobs/studio/preview.json')) return { ok: true, value: { version: 'v1', bytes: MANIFEST_JSON.length } }
-        if (p.endsWith('demo-app/DESIGN.md')) return { ok: true, value: { version: 'v1', bytes: DESIGN_MD.length } }
+        recordWorkspaceCall('stat', sessionId, p)
+        if (p === '.vobs/studio/preview.json') return { ok: true, value: { version: 'v1', bytes: MANIFEST_JSON.length } }
+        if (p === 'demo-app/DESIGN.md') return { ok: true, value: { version: 'v1', bytes: DESIGN_MD.length } }
         return { ok: false, error: { code: 'workspace-file/not-found', message: p } }
       },
       read: async (sessionId, filePath, range) => {
         const p = String(filePath)
-        if (p.endsWith('.vobs/studio/preview.json')) return { ok: true, value: { text: MANIFEST_JSON, lines: MANIFEST_JSON.split('\n').length, eof: true } }
-        if (p.endsWith('demo-app/DESIGN.md')) return { ok: true, value: { text: DESIGN_MD, lines: DESIGN_MD.split('\n').length, eof: true } }
+        recordWorkspaceCall('read', sessionId, p)
+        if (p === '.vobs/studio/preview.json') return { ok: true, value: { text: MANIFEST_JSON, lines: MANIFEST_JSON.split('\n').length, eof: true } }
+        if (p === 'demo-app/DESIGN.md') return { ok: true, value: { text: DESIGN_MD, lines: DESIGN_MD.split('\n').length, eof: true } }
         return { ok: false, error: { code: 'workspace-file/not-found', message: p } }
       }
     }
@@ -280,6 +315,31 @@ check('panel rendered', !!shadow?.querySelector('.studio'))
 
 const ready = await until(() => shadow.querySelectorAll('.studio__page-btn').length === 2)
 check('panel reached ready: status + page buttons render', ready, `page-btns=${shadow.querySelectorAll('.studio__page-btn').length}`)
+
+section('5b. The Host read carries the REAL session identity (regression: gateway/lookup-failed)')
+check('workspaceFiles was actually called', workspaceCalls.length > 0)
+check(
+  'every call sends the row identity (byId key / row.id), never an empty id',
+  workspaceCalls.length > 0 && workspaceCalls.every(call => call.sessionId === SESSION_ID),
+  workspaceCalls.map(call => `${call.method}:${call.sessionId === '' ? '<empty>' : call.sessionId}`).join(' | ')
+)
+check(
+  'no call sends the legacy row.sessionId field (undefined on this DSH) as the id',
+  workspaceCalls.every(call => call.sessionId !== 'undefined'),
+  workspaceCalls.map(call => call.sessionId).join(',')
+)
+check(
+  'manifest + DESIGN.md are requested workspace-RELATIVE (Host resolves cwd = workspaceRoot)',
+  workspaceCalls.some(call => call.path === '.vobs/studio/preview.json') &&
+    workspaceCalls.some(call => call.path === 'demo-app/DESIGN.md'),
+  workspaceCalls.map(call => call.path).join(',')
+)
+check(
+  'the paged read face is used when readBytes is absent',
+  workspaceCalls.some(call => call.method === 'read'),
+  workspaceCalls.map(call => call.method).join(',')
+)
+
 check('status shows page count and build version', (shadow.querySelector('.studio__status-text')?.textContent ?? '').includes('2 page(s)') && (shadow.querySelector('.studio__status-text')?.textContent ?? '').includes('v1'))
 check('design card renders DESIGN.md with headings', (shadow.querySelector('.studio__design-body')?.textContent ?? '').includes('print editorial') && (shadow.querySelector('.studio__design-body')?.textContent ?? '').includes('Fraunces'))
 
@@ -288,7 +348,8 @@ dom.window.open = url => {
   opened.push(String(url))
   return null
 }
-shadow.querySelectorAll('.studio__page-btn')[0].click()
+// Guarded: a failing panel must report, not abort the whole verification run.
+shadow.querySelectorAll('.studio__page-btn')[0]?.click()
 await tick()
 check('opening a page targets DSH browser URL', opened[0] === 'http://127.0.0.1:5218/pages/dashboard.html', String(opened[0]))
 
@@ -367,10 +428,66 @@ const errorText = shadow3?.querySelector('.studio__error')?.textContent ?? ''
 check('broken manifest JSON surfaces as an error', failed, errorText)
 check('error message names the file and the fix', errorText.includes('not valid JSON') && errorText.includes('Rebuild'), errorText)
 
-section('9. Final cleanup')
+// 8d. No manifest yet: BOTH faces answer the typed not-found envelope. That is the normal
+// first-run state, so the card must stay friendly (no red Host diagnostic), unlike a real
+// transport/identity failure.
+const notFound = async (sessionId, filePath) => {
+  recordWorkspaceCall('read', sessionId, filePath)
+  return { ok: false, error: { code: 'workspace-file/not-found', message: `no entry at "${filePath}"` } }
+}
+fakeServices.remote.workspaceFiles.stat = notFound
+fakeServices.remote.workspaceFiles.read = notFound
+const shadow4 = applyAndMount()
+const firstRun = await until(() => shadow4?.querySelector('.studio__steps') !== null)
+check('not-found (no build yet) shows the setup card', firstRun)
+check(
+  'not-found is not reported as a Host diagnostic',
+  shadow4?.querySelector('.studio__diag') === null,
+  shadow4?.querySelector('.studio__diag')?.textContent
+)
+
+// 8e. A session list with no usable identity must NOT reach the Host: an empty id makes the
+// Host's workspaceFileScope lookup throw and the wire only says "gateway/lookup-failed".
+const callsBeforeIdentityProbe = workspaceCalls.length
+fakeServices.sessions.list.getSnapshot = () => ({
+  ids: [''],
+  byId: { '': { blank: false, updatedAt: 5, cwd: 'C:/work/demo' } }
+})
+fakeServices.remote.workspaceFiles.stat = async () => ({ ok: true, value: { version: 'v1' } })
+fakeServices.remote.workspaceFiles.read = async () => ({ ok: true, value: { text: MANIFEST_JSON, lines: 1, eof: true } })
+const shadow5 = applyAndMount()
+const waited = await until(() => (shadow5?.querySelector('.studio__placeholder p')?.textContent ?? '').includes('no usable session id'))
+check('an identity-less session list is reported as retrying, not as a Host failure', waited, shadow5?.querySelector('.studio__placeholder')?.textContent)
+check(
+  'no Host call is attempted without an identity (empty id would be gateway/lookup-failed)',
+  workspaceCalls.length === callsBeforeIdentityProbe,
+  workspaceCalls.slice(callsBeforeIdentityProbe).map(call => `${call.method}:<${call.sessionId}>`).join(',')
+)
+fakeServices.sessions.list.getSnapshot = () => realSessionsSnapshot()
+
+// 8f. The readBytes face works too (wire envelope + native bytes, same absolutePath echo).
+section('9. The readBytes face')
+fakeServices.remote.workspaceFiles.stat = async () => ({ ok: true, value: { version: 'v1' } })
+fakeServices.remote.workspaceFiles.read = async () => ({ ok: false, error: { code: 'workspace-file/unsupported', message: 'read unavailable' } })
+fakeServices.remote.workspaceFiles.readBytes = async (sessionId, filePath) => {
+  recordWorkspaceCall('readBytes', sessionId, filePath)
+  const text = String(filePath) === 'demo-app/DESIGN.md' ? DESIGN_MD : String(filePath) === '.vobs/studio/preview.json' ? MANIFEST_JSON : undefined
+  if (text === undefined) return { ok: false, error: { code: 'workspace-file/not-found', message: String(filePath) } }
+  return { ok: true, value: { offset: 0, data: new TextEncoder().encode(text), eof: true, absolutePath: String(filePath), version: 'v1' } }
+}
+const shadow6 = applyAndMount()
+const bytesReady = await until(() => shadow6?.querySelectorAll('.studio__page-btn').length === 2)
+check('readBytes face reaches ready with the same identity', bytesReady)
+check(
+  'readBytes carries the real session identity',
+  workspaceCalls.some(call => call.method === 'readBytes' && call.sessionId === SESSION_ID),
+  workspaceCalls.filter(call => call.method === 'readBytes').map(call => call.sessionId).join(',')
+)
+
+section('10. Final cleanup')
 for (const cleanup of cleanups.splice(0)) cleanup()
 for (const dispose of disposers.splice(0)) dispose()
-check('final mount emptied after cleanup', (shadow3?.childNodes.length ?? -1) === 0)
+check('final mount emptied after cleanup', (shadow6?.childNodes.length ?? -1) === 0)
 
 /* ------------------------------------------------------------------- Result */
 

@@ -61,8 +61,22 @@ export interface ProjectSource {
 
 /* ------------------------------------------------- Defensive reads of DSH services */
 
+/**
+ * One row of this DSH build's session-list snapshot.
+ *
+ * Verified in the installed asar (`dsh-api-session-controller/lib/types/client/sessions/
+ * service.js` → `projectList()`): the snapshot is `{ ids, byId }` and every row is built as
+ * `byId[entry.sessionId] = { id: entry.sessionId, displayTitle, blank, updatedAt, cwd, … }`.
+ * **The identity is the `byId` key / the row's `id` — there is no `sessionId` row field.**
+ * Reading `row.sessionId` produced `''`, and the Host's `workspaceFileScope` lookup throws on
+ * an empty id (`sessionPersistence.stat('')` → "cannot encode an empty path segment"), which
+ * reaches the logger only as `gateway/lookup-failed`. An empty id is never sent.
+ */
 interface SessionRow {
+  readonly id?: string
   readonly sessionId?: string
+  readonly key?: string
+  readonly uuid?: string
   readonly title?: string
   readonly blank?: boolean
   readonly updatedAt?: number
@@ -74,36 +88,79 @@ interface SnapshotStore<T> {
   subscribe?(listener: () => void): () => void
 }
 
-/** Which session to use as the current workspace: the most recently updated non-blank one. */
-function pickSession(ctx: DshClientContext | undefined): SessionRow | undefined {
+type SessionPick =
+  | { readonly kind: 'ok'; readonly id: string; readonly workspace?: string }
+  | { readonly kind: 'no-service' }
+  | { readonly kind: 'no-identity' }
+
+const IDENTITY_KEYS = ['id', 'sessionId', 'key', 'uuid'] as const
+
+/** First non-empty identity of one row, preferring the list map key (on this build it IS the id). */
+function identityOf(row: SessionRow, mapKey: string | undefined): string | undefined {
+  for (const candidate of [mapKey, ...IDENTITY_KEYS.map(key => (row as Record<string, unknown>)[key])]) {
+    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim()
+  }
+  return undefined
+}
+
+/**
+ * Which session to use as the current workspace: the most recently updated non-blank one,
+ * preferring rows that expose a `cwd`.
+ */
+function pickSession(ctx: DshClientContext | undefined): SessionPick {
   const list = (ctx?.get?.('sessions') as { list?: SnapshotStore<{ byId?: Record<string, SessionRow> }> } | undefined)?.list
-  if (list === undefined || typeof list.getSnapshot !== 'function') return undefined
+  if (list === undefined || typeof list.getSnapshot !== 'function') return { kind: 'no-service' }
 
   let snapshot: { byId?: Record<string, SessionRow> }
   try {
     snapshot = list.getSnapshot()
   } catch {
-    return undefined
+    return { kind: 'no-service' }
   }
-  const rows = Object.values(snapshot.byId ?? {}).filter(row => row.blank !== true)
-  if (rows.length === 0) return undefined
-  return rows.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0]
+  const candidates = Object.entries(snapshot.byId ?? {})
+    .map(([mapKey, row]) => ({ row, id: identityOf(row, mapKey) }))
+    .filter((candidate): candidate is { row: SessionRow; id: string } => candidate.id !== undefined && candidate.row.blank !== true)
+  if (candidates.length === 0) return { kind: 'no-identity' }
+
+  const withWorkspace = candidates.filter(candidate => typeof candidate.row.cwd === 'string' && candidate.row.cwd.trim() !== '')
+  const pool = withWorkspace.length > 0 ? withWorkspace : candidates
+  const newest = [...pool].sort((a, b) => (b.row.updatedAt ?? 0) - (a.row.updatedAt ?? 0))[0]
+  const workspace = typeof newest.row.cwd === 'string' && newest.row.cwd.trim() !== '' ? newest.row.cwd : undefined
+  return { kind: 'ok', id: newest.id, workspace }
+}
+
+/**
+ * Wire envelope: this DSH's Remote methods return a RESULT UNION, not the bare payload —
+ * `{ ok: true, value }` / `{ ok: false, error }` (verified in `typert.remote-client.js` and
+ * the official sidebar resources, which all branch on `result.ok`). Bare payloads stay
+ * accepted for mocks/back-compat.
+ */
+type RemoteResult<T> = { ok: true; value: T } | { ok: false; error: { code: string; message: string } } | T
+
+/** Unwrap one Remote result; a failure becomes an Error whose message starts with the code. */
+function unwrapResult<T>(raw: RemoteResult<T>): T {
+  if (raw !== null && typeof raw === 'object' && 'ok' in (raw as Record<string, unknown>)) {
+    const envelope = raw as { ok?: unknown; value?: unknown; error?: { code?: unknown; message?: unknown } }
+    if (envelope.ok === true) return envelope.value as T
+    throw new Error(`${String(envelope.error?.code ?? 'unknown')}: ${String(envelope.error?.message ?? 'remote call failed')}`)
+  }
+  return raw as T
 }
 
 interface WorkspaceFilesApi {
-  readonly stat?: (sessionId: string, path: string, signal?: unknown) => Promise<{ version?: unknown; bytes?: number } | undefined>
+  readonly stat?: (sessionId: string, path: string, signal?: unknown) => Promise<RemoteResult<{ version?: unknown; bytes?: number } | undefined>>
   readonly read?: (
     sessionId: string,
     path: string,
     range?: { offset?: number; limit?: number },
     signal?: unknown
-  ) => Promise<{ text?: string; lines?: number; eof?: boolean } | undefined>
+  ) => Promise<RemoteResult<{ text?: string; lines?: number; eof?: boolean } | undefined>>
   readonly readBytes?: (
     sessionId: string,
     path: string,
     options?: { range?: unknown; baseFile?: string },
     signal?: unknown
-  ) => Promise<{ data?: Uint8Array } | Uint8Array | undefined>
+  ) => Promise<RemoteResult<{ data?: Uint8Array } | Uint8Array | undefined>>
 }
 
 function workspaceFilesOf(ctx: DshClientContext | undefined): WorkspaceFilesApi | undefined {
@@ -130,7 +187,7 @@ function asBytes(value: unknown): ArrayBufferView | undefined {
 /** Read the whole file. Try "one-shot readBytes" first, then page by line — both shapes appear in the docs. */
 async function readWholeFile(api: WorkspaceFilesApi, sessionId: string, path: string): Promise<string> {
   if (typeof api.readBytes === 'function') {
-    const bytes = asBytes(await api.readBytes(sessionId, path, {}))
+    const bytes = asBytes(unwrapResult(await api.readBytes(sessionId, path, {})))
     if (bytes !== undefined) return new TextDecoder().decode(bytes)
   }
   if (typeof api.read !== 'function') throw new Error('workspaceFiles has no usable read method')
@@ -138,7 +195,7 @@ async function readWholeFile(api: WorkspaceFilesApi, sessionId: string, path: st
   let text = ''
   let offset = 1
   for (let page = 0; page < 20; page += 1) {
-    const result = await api.read(sessionId, path, { offset })
+    const result = unwrapResult(await api.read(sessionId, path, { offset }))
     if (result === undefined) break
     if (page > 0) text += '\n'
     text += result.text ?? ''
@@ -174,18 +231,20 @@ export function createProjectSource(
   const session = pickSession(ctx)
   const api = workspaceFilesOf(ctx)
 
-  if (session === undefined || api === undefined) {
+  if (session.kind !== 'ok' || api === undefined) {
     projectState.value = {
       status: 'unavailable',
-      message: session === undefined
-        ? 'Cannot read the session list (sessions service unavailable), so the workspace is unknown.'
+      message: session.kind !== 'ok'
+        ? session.kind === 'no-service'
+          ? 'Cannot read the session list (sessions service unavailable), so the workspace is unknown.'
+          : 'The session list exposed no usable session id yet, so the workspace is unknown.'
         : 'Cannot read the workspace-files service (remote.workspaceFiles unavailable), so workspace files cannot be read.'
     }
     return { state: projectState, refresh: () => {}, dispose: () => {} }
   }
 
-  const sessionId = String(session.sessionId ?? '')
-  const workspace = session.cwd
+  const sessionId = session.id
+  const workspace = session.workspace
   let lastVersion: unknown
   let disposed = false
   let inFlight = false
@@ -232,7 +291,7 @@ export function createProjectSource(
     if (disposed) return
     try {
       if (typeof api.stat === 'function') {
-        const info = await api.stat(sessionId, REPORT_PATH)
+        const info = unwrapResult(await api.stat(sessionId, REPORT_PATH))
         const version = info?.version
         if (version === undefined || version === lastVersion) {
           // Version undetectable or unchanged — still make sure the first read gets content

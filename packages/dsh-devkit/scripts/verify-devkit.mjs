@@ -236,16 +236,33 @@ const report = {
 }
 let fileVersion = 1
 let readCount = 0
+const workspaceCalls = []
 const workspaceFiles = {
-  async stat() {
-    return { version: fileVersion }
+  async stat(sessionId, target) {
+    workspaceCalls.push({ method: 'stat', sessionId: String(sessionId), path: String(target) })
+    return { ok: true, value: { version: fileVersion } }
   },
-  async readBytes(_sessionId, target) {
+  async readBytes(sessionId, target) {
     readCount += 1
-    if (target !== '.vobs/check.json') throw new Error('lookup-not-found')
-    return new TextEncoder().encode(JSON.stringify(report))
+    workspaceCalls.push({ method: 'readBytes', sessionId: String(sessionId), path: String(target) })
+    if (target !== '.vobs/check.json') return { ok: false, error: { code: 'workspace-file/not-found', message: String(target) } }
+    return { ok: true, value: { offset: 0, data: new TextEncoder().encode(JSON.stringify(report)), eof: true, absolutePath: String(target), version: 'v1' } }
   }
 }
+
+/**
+ * The REAL row shape of the installed DSH (0.2.0-rc.2, `dsh-api-session-controller/lib/
+ * types/client/sessions/service.js → projectList()`): `byId[sessionId] = { id: sessionId, … }`
+ * — the identity is the map key / `id`, and `sessionId` is not a row field.
+ */
+const SESSION_ID = 's1'
+const sessionsSnapshot = () => ({
+  ids: [SESSION_ID, 's2'],
+  byId: {
+    [SESSION_ID]: { id: SESSION_ID, displayTitle: 'demo', blank: false, cwd: 'C:/demo', updatedAt: 100 },
+    s2: { id: 's2', displayTitle: 'Old session', blank: false, cwd: 'C:/old', updatedAt: 1 }
+  }
+})
 
 const secondRegistered = []
 applyWith({
@@ -261,12 +278,7 @@ applyWith({
     if (name === 'sessions') {
       return {
         list: {
-          getSnapshot: () => ({
-            byId: {
-              s1: { sessionId: 's1', title: 'demo', cwd: 'C:/demo', updatedAt: 100 },
-              s2: { sessionId: 's2', title: 'Old session', cwd: 'C:/old', updatedAt: 1 }
-            }
-          })
+          getSnapshot: () => sessionsSnapshot()
         }
       }
     }
@@ -277,6 +289,16 @@ applyWith({
 await settle()
 
 check('read the report (really went through remote.workspaceFiles)', readCount > 0, String(readCount))
+check(
+  'the Host read used the real session identity (byId key / row.id), never an empty id',
+  workspaceCalls.length > 0 && workspaceCalls.every(call => call.sessionId === SESSION_ID),
+  workspaceCalls.map(call => `${call.method}:${call.sessionId === '' ? '<empty>' : call.sessionId}`).join(' | ')
+)
+check(
+  'report is requested workspace-relative (the Host resolves cwd = workspaceRoot)',
+  workspaceCalls.some(call => call.path === '.vobs/check.json'),
+  workspaceCalls.map(call => call.path).join(',')
+)
 check("displayed the session's workspace", text().includes('C:/demo'), text().slice(0, 160))
 check('issue entry error code rendered', text().includes('VOBS_C210'))
 check('issue message rendered', text().includes('effect wrote to the signal it depends on'))

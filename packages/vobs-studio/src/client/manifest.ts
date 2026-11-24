@@ -62,8 +62,24 @@ export interface StudioSource {
 
 /* ------------------------------------------------- Defensive reads of DSH services */
 
+/**
+ * One row of this DSH build's session-list snapshot.
+ *
+ * Verified in the installed asar (`dsh-api-session-controller/lib/types/client/sessions/
+ * service.js` → `projectList()`): the snapshot is `{ ids, byId }` and every row is built as
+ * `byId[entry.sessionId] = { id: entry.sessionId, displayTitle, blank, updatedAt, cwd, … }`.
+ * **The identity is the `byId` key / the row's `id` — there is no `sessionId` row field**
+ * (an older documented shape had one). Reading `row.sessionId` therefore produced
+ * `undefined` → `''`, and the Host's `workspaceFileScope` lookup resolves that id through
+ * `sessionPersistence.stat('')`, which throws ("cannot encode an empty path segment") — the
+ * wire only reports the opaque `gateway/lookup-failed` that shipped on a real install.
+ * Every known key is tried; an empty id is NEVER sent.
+ */
 interface SessionRow {
+  readonly id?: string
   readonly sessionId?: string
+  readonly key?: string
+  readonly uuid?: string
   readonly title?: string
   readonly blank?: boolean
   readonly updatedAt?: number
@@ -75,20 +91,63 @@ interface SnapshotStore<T> {
   subscribe?(listener: () => void): () => void
 }
 
-/** Which session to use as the current workspace: the most recently updated non-blank one. */
-function pickSession(ctx: DshClientContext | undefined): SessionRow | undefined {
-  const list = (ctx?.get?.('sessions') as { list?: SnapshotStore<{ byId?: Record<string, SessionRow> }> } | undefined)?.list
-  if (list === undefined || typeof list.getSnapshot !== 'function') return undefined
+/** Outcome of choosing the session whose workspace the panel follows. */
+type SessionPick =
+  | { readonly kind: 'ok'; readonly id: string; readonly identityKey: string; readonly workspace?: string }
+  | { readonly kind: 'no-service' }
+  | { readonly kind: 'no-identity' }
 
-  let snapshot: { byId?: Record<string, SessionRow> }
+/** Row fields that have carried the session identity across DSH versions. */
+const IDENTITY_KEYS = ['id', 'sessionId', 'key', 'uuid'] as const
+
+/**
+ * First non-empty identity of one row, preferring the list map key — on this build the key
+ * IS the session id (`byId[entry.sessionId]`), so it outranks any field.
+ */
+function identityOf(row: SessionRow, mapKey: string | undefined): { id: string; key: string } | undefined {
+  const candidates: { value: unknown; key: string }[] = [{ value: mapKey, key: 'byId key' }]
+  const record = row as Record<string, unknown>
+  for (const key of IDENTITY_KEYS) candidates.push({ value: record[key], key })
+  for (const candidate of candidates) {
+    if (typeof candidate.value === 'string' && candidate.value.trim() !== '') {
+      return { id: candidate.value.trim(), key: candidate.key }
+    }
+  }
+  return undefined
+}
+
+/**
+ * Which session to use as the current workspace: the most recently updated non-blank row,
+ * preferring rows that expose a `cwd` (a row without one cannot give a readable
+ * "Workspace:" line — subagent-catalog placeholders carry none).
+ *
+ * The panel is a global page (DSH hands a `main` slot no session identity), so "most
+ * recently updated" is the honest available signal: it is the session the user last used,
+ * which is where the build they are looking at came from.
+ */
+function pickSession(ctx: DshClientContext | undefined): SessionPick {
+  const list = (ctx?.get?.('sessions') as { list?: SnapshotStore<{ ids?: unknown; byId?: Record<string, SessionRow> }> } | undefined)?.list
+  if (list === undefined || typeof list.getSnapshot !== 'function') return { kind: 'no-service' }
+
+  let snapshot: { ids?: unknown; byId?: Record<string, SessionRow> }
   try {
     snapshot = list.getSnapshot()
   } catch {
-    return undefined
+    return { kind: 'no-service' }
   }
-  const rows = Object.values(snapshot.byId ?? {}).filter(row => row.blank !== true)
-  if (rows.length === 0) return undefined
-  return rows.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0]
+
+  const candidates = Object.entries(snapshot.byId ?? {})
+    .map(([mapKey, row]) => ({ row, identity: identityOf(row, mapKey) }))
+    .filter((candidate): candidate is { row: SessionRow; identity: { id: string; key: string } } =>
+      candidate.identity !== undefined && candidate.row.blank !== true
+    )
+  if (candidates.length === 0) return { kind: 'no-identity' }
+
+  const withWorkspace = candidates.filter(candidate => typeof candidate.row.cwd === 'string' && candidate.row.cwd.trim() !== '')
+  const pool = withWorkspace.length > 0 ? withWorkspace : candidates
+  const newest = [...pool].sort((a, b) => (b.row.updatedAt ?? 0) - (a.row.updatedAt ?? 0))[0]
+  const workspace = typeof newest.row.cwd === 'string' && newest.row.cwd.trim() !== '' ? newest.row.cwd : undefined
+  return { kind: 'ok', id: newest.identity.id, identityKey: newest.identity.key, workspace }
 }
 
 /**
@@ -103,13 +162,13 @@ export type RemoteResult<T> = { ok: true; value: T } | { ok: false; error: { cod
  * Unwrap one Remote call result: envelope → value or a formatted failure; anything
  * without an `ok` field is treated as a bare payload (mocks, older shapes).
  */
-function unwrapCall<T>(raw: unknown): { kind: 'value'; value: T } | { kind: 'failure'; reason: string } {
+function unwrapCall<T>(raw: unknown): { kind: 'value'; value: T } | { kind: 'failure'; reason: string; code: string } {
   if (raw !== null && typeof raw === 'object' && 'ok' in (raw as Record<string, unknown>)) {
     const r = raw as { ok?: unknown; value?: unknown; error?: { code?: unknown; message?: unknown } }
     if (r.ok === true) return { kind: 'value', value: r.value as T }
     const code = String(r.error?.code ?? 'unknown')
     const message = String(r.error?.message ?? 'remote call failed')
-    return { kind: 'failure', reason: `${code}: ${message}` }
+    return { kind: 'failure', reason: `${code}: ${message}`, code }
   }
   return { kind: 'value', value: raw as T }
 }
@@ -171,10 +230,15 @@ function asBytes(value: unknown): ArrayBufferView | undefined {
 /**
  * Read a file through EVERY remote face until one returns real content; aggregate the
  * per-face forensics so a total failure still carries the full evidence trail.
+ *
+ * `codes` are the typed failure codes of the failed faces: the caller uses them to tell the
+ * EXPECTED first-run state (`workspace-file/not-found`, no build yet) from a real Host
+ * failure, which must never be swallowed.
  */
-async function readFileBest(faces: WorkspaceFilesApi[], sessionId: string, path: string): Promise<{ kind: 'ok'; text: string } | { kind: 'unreadable'; reason: string }> {
-  if (faces.length === 0) return { kind: 'unreadable', reason: 'no workspaceFiles face available' }
+async function readFileBest(faces: WorkspaceFilesApi[], sessionId: string, path: string): Promise<{ kind: 'ok'; text: string } | { kind: 'unreadable'; reason: string; codes: string[] }> {
+  if (faces.length === 0) return { kind: 'unreadable', reason: 'no workspaceFiles face available', codes: [] }
   const reports: string[] = []
+  const codes: string[] = []
   let allEmptyOk = true
   for (let i = 0; i < faces.length; i += 1) {
     const read = await readTextWithReason(faces[i], sessionId, path)
@@ -184,17 +248,19 @@ async function readFileBest(faces: WorkspaceFilesApi[], sessionId: string, path:
       reports.push(`${tag}: ok but empty${read.debug ? ` (${read.debug})` : ''}`)
     } else {
       allEmptyOk = false
+      if (read.code !== undefined) codes.push(read.code)
       reports.push(`${tag}: ${read.reason}${read.debug ? ` (${read.debug})` : ''}`)
     }
   }
   if (allEmptyOk) return { kind: 'ok', text: '' }
-  return { kind: 'unreadable', reason: reports.join(' | ') }
+  return { kind: 'unreadable', reason: reports.join(' | '), codes }
 }
 
-export async function readTextWithReason(api: WorkspaceFilesApi, sessionId: string, path: string): Promise<{ kind: 'ok'; text: string; debug?: string } | { kind: 'unreadable'; reason: string; debug?: string }> {
+export async function readTextWithReason(api: WorkspaceFilesApi, sessionId: string, path: string): Promise<{ kind: 'ok'; text: string; debug?: string } | { kind: 'unreadable'; reason: string; code?: string; debug?: string }> {
   let sawChannel = false
   let allEmpty = true
   let reason: string | undefined
+  let code: string | undefined
   const debug: string[] = []
 
   if (typeof api.readBytes === 'function') {
@@ -204,6 +270,7 @@ export async function readTextWithReason(api: WorkspaceFilesApi, sessionId: stri
       if (unwrapped.kind === 'failure') {
         allEmpty = false
         reason = unwrapped.reason
+        code = unwrapped.code
         debug.push(`readBytes failed: ${reason}`)
       } else {
         const bytes = asBytes(unwrapped.value)
@@ -230,6 +297,7 @@ export async function readTextWithReason(api: WorkspaceFilesApi, sessionId: stri
         if (unwrapped.kind === 'failure') {
           allEmpty = false
           reason = unwrapped.reason
+          code = unwrapped.code
           debug.push(`read failed: ${reason}`)
           break
         }
@@ -264,7 +332,7 @@ export async function readTextWithReason(api: WorkspaceFilesApi, sessionId: stri
 
   if (!sawChannel) return { kind: 'unreadable', reason: 'workspaceFiles has no usable read method' }
   if (allEmpty) return { kind: 'ok', text: '', debug: debug.join(' | ') } // the file exists with zero content
-  return { kind: 'unreadable', reason: reason ?? 'the file could not be read', debug: debug.join(' | ') }
+  return { kind: 'unreadable', reason: reason ?? 'the file could not be read', ...(code === undefined ? {} : { code }), debug: debug.join(' | ') }
 }
 
 /** Back-compat wrapper: text or undefined. */
@@ -327,31 +395,40 @@ export function createStudioSource(ctx: DshClientContext | undefined, options: S
     try {
       const session = pickSession(ctx)
       const faces = workspaceFacesOf(ctx)
-      if (session === undefined || faces.length === 0) {
+      if (session.kind !== 'ok' || faces.length === 0) {
         setState({
           status: 'unavailable',
-          message: session === undefined
-            ? 'Waiting for the sessions service (it registers after plugins load) — retrying…'
-            : 'Waiting for the workspace-files service — retrying…'
+          message: faces.length === 0
+            ? 'Waiting for the workspace-files service — retrying…'
+            : session.kind === 'no-service'
+              ? 'Waiting for the sessions service (it registers after plugins load) — retrying…'
+              : 'The session list exposed no usable session id — retrying…'
         })
         return
       }
-      sessionId = String(session.sessionId ?? '')
-      workspace = session.cwd
+      sessionId = session.id
+      workspace = session.workspace
 
       /**
-       * The Host's file APIs take an ABSOLUTE path ("the filesystem's execution world" —
-       * verified in the asar docstring); compose workspace + rel. Existence is decided by
-       * the read itself — stat never proved reliable across faces.
+       * Paths are WORKSPACE-RELATIVE. The Host contract (`dsh-api-workspace-files`) resolves
+       * every read with `cwd: workspaceRoot` — the selected session's header `cwd` — so the
+       * relative form is exactly "this session's workspace" without composing an absolute
+       * path (and without guessing the client's path separator). Existence is decided by the
+       * read itself; `stat` is not part of this flow.
        */
-      const manifestPath = joinPath(workspace, MANIFEST_PATH)
+      const manifestPath = MANIFEST_PATH
 
       const read = await readFileBest(faces, sessionId, manifestPath)
       if (read.kind === 'unreadable') {
-        // Read failed: either no manifest (the common case — a missing file throws on the
-        // real Host) or a transport failure. An already-ready panel keeps its preview; a
-        // non-ready one shows the setup card WITH the Host's real error text.
-        if (studioState.value.status !== 'ready') showMissing(sessionId, workspace, read.reason)
+        /**
+         * One typed failure is EXPECTED: with no build yet, every face answers
+         * `workspace-file/not-found`. That is the friendly setup card, not a Host error —
+         * a red diagnostic there would train users to ignore it on a fresh install.
+         * Everything else (transport failure, `gateway/lookup-failed`, schema mismatch…)
+         * keeps surfacing the Host's real text.
+         */
+        const onlyMissing = read.codes.length > 0 && read.codes.every(code => code === 'workspace-file/not-found')
+        if (studioState.value.status !== 'ready') showMissing(sessionId, workspace, onlyMissing ? undefined : read.reason)
         return
       }
       if (read.text.trim() === '') {
@@ -392,7 +469,8 @@ export function createStudioSource(ctx: DshClientContext | undefined, options: S
       const version = manifest.version ?? 0
       if (version !== lastDesignVersion) {
         lastDesignVersion = version
-        const designPath = joinPath(joinPath(workspace, String(manifest.project?.dir ?? '')), 'DESIGN.md')
+        // Relative to the same workspace root; `project.dir` is workspace-relative in the manifest.
+        const designPath = joinPath(String(manifest.project?.dir ?? ''), 'DESIGN.md')
         const design = await readFileBest(faces, sessionId, designPath)
         if (design.kind === 'ok' && design.text.trim() !== '') {
           setState({ designMdText: design.text, designMdNote: undefined })

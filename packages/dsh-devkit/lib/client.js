@@ -2203,18 +2203,37 @@ const CAPABILITIES = [
   { name: "DSH skill packaging", status: "todo", note: "package the AI context as a skill, auto-loaded on task match — not done yet" }
 ];
 const REPORT_PATH = ".vobs/check.json";
+const IDENTITY_KEYS = ["id", "sessionId", "key", "uuid"];
+function identityOf(row, mapKey) {
+  for (const candidate of [mapKey, ...IDENTITY_KEYS.map((key) => row[key])]) {
+    if (typeof candidate === "string" && candidate.trim() !== "") return candidate.trim();
+  }
+  return void 0;
+}
 function pickSession(ctx) {
   const list = ctx?.get?.("sessions")?.list;
-  if (list === void 0 || typeof list.getSnapshot !== "function") return void 0;
+  if (list === void 0 || typeof list.getSnapshot !== "function") return { kind: "no-service" };
   let snapshot;
   try {
     snapshot = list.getSnapshot();
   } catch {
-    return void 0;
+    return { kind: "no-service" };
   }
-  const rows = Object.values(snapshot.byId ?? {}).filter((row) => row.blank !== true);
-  if (rows.length === 0) return void 0;
-  return rows.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0];
+  const candidates = Object.entries(snapshot.byId ?? {}).map(([mapKey, row]) => ({ row, id: identityOf(row, mapKey) })).filter((candidate) => candidate.id !== void 0 && candidate.row.blank !== true);
+  if (candidates.length === 0) return { kind: "no-identity" };
+  const withWorkspace = candidates.filter((candidate) => typeof candidate.row.cwd === "string" && candidate.row.cwd.trim() !== "");
+  const pool = withWorkspace.length > 0 ? withWorkspace : candidates;
+  const newest = [...pool].sort((a, b) => (b.row.updatedAt ?? 0) - (a.row.updatedAt ?? 0))[0];
+  const workspace = typeof newest.row.cwd === "string" && newest.row.cwd.trim() !== "" ? newest.row.cwd : void 0;
+  return { kind: "ok", id: newest.id, workspace };
+}
+function unwrapResult(raw) {
+  if (raw !== null && typeof raw === "object" && "ok" in raw) {
+    const envelope = raw;
+    if (envelope.ok === true) return envelope.value;
+    throw new Error(`${String(envelope.error?.code ?? "unknown")}: ${String(envelope.error?.message ?? "remote call failed")}`);
+  }
+  return raw;
 }
 function workspaceFilesOf(ctx) {
   const remote = ctx?.get?.("remote");
@@ -2228,14 +2247,14 @@ function asBytes(value) {
 }
 async function readWholeFile(api, sessionId, path) {
   if (typeof api.readBytes === "function") {
-    const bytes = asBytes(await api.readBytes(sessionId, path, {}));
+    const bytes = asBytes(unwrapResult(await api.readBytes(sessionId, path, {})));
     if (bytes !== void 0) return new TextDecoder().decode(bytes);
   }
   if (typeof api.read !== "function") throw new Error("workspaceFiles has no usable read method");
   let text = "";
   let offset = 1;
   for (let page = 0; page < 20; page += 1) {
-    const result = await api.read(sessionId, path, { offset });
+    const result = unwrapResult(await api.read(sessionId, path, { offset }));
     if (result === void 0) break;
     if (page > 0) text += "\n";
     text += result.text ?? "";
@@ -2251,17 +2270,17 @@ function createProjectSource(ctx, options = {}) {
   projectState.value = { status: "loading", message: "Reading the check report…" };
   const session = pickSession(ctx);
   const api = workspaceFilesOf(ctx);
-  if (session === void 0 || api === void 0) {
+  if (session.kind !== "ok" || api === void 0) {
     projectState.value = {
       status: "unavailable",
-      message: session === void 0 ? "Cannot read the session list (sessions service unavailable), so the workspace is unknown." : "Cannot read the workspace-files service (remote.workspaceFiles unavailable), so workspace files cannot be read."
+      message: session.kind !== "ok" ? session.kind === "no-service" ? "Cannot read the session list (sessions service unavailable), so the workspace is unknown." : "The session list exposed no usable session id yet, so the workspace is unknown." : "Cannot read the workspace-files service (remote.workspaceFiles unavailable), so workspace files cannot be read."
     };
     return { state: projectState, refresh: () => {
     }, dispose: () => {
     } };
   }
-  const sessionId = String(session.sessionId ?? "");
-  const workspace = session.cwd;
+  const sessionId = session.id;
+  const workspace = session.workspace;
   let lastVersion;
   let disposed = false;
   let inFlight = false;
@@ -2303,7 +2322,7 @@ function createProjectSource(ctx, options = {}) {
     if (disposed) return;
     try {
       if (typeof api.stat === "function") {
-        const info = await api.stat(sessionId, REPORT_PATH);
+        const info = unwrapResult(await api.stat(sessionId, REPORT_PATH));
         const version = info?.version;
         if (version === void 0 || version === lastVersion) {
           if (projectState.value.status === "loading") await load();
