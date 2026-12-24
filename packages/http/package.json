@@ -35,6 +35,6 @@
   "dependencies": {
     "@vobs/runtime": "workspace:*",
     "@vobs/vobs": "workspace:*",
-    "axios": "^1.20.0"
+    "axios": "^1.22.0"
   }
 }
